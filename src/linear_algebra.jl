@@ -1,37 +1,86 @@
-# Returns the unique `circshift` amounts that `row_mat_times_mat` applies to the flattened
-# arrays, for `sm1` of *padded* shape `(d, l)` and `sm2` of *padded* shape `(d, d)`.
+# General homomorphic matrix multiplication `C = A·B` for arbitrary shapes `A_{m×l} · B_{l×n}`,
+# implementing the enhanced HEGMM algorithm (Algorithm 2) of Gao et al., "Secure and efficient
+# general matrix multiplication on cloud using homomorphic encryption", J. Supercomputing 2024
+# (https://doi.org/10.1007/s11227-024-06428-8), which generalizes the square/rectangular E2DM
+# algorithm of Jiang et al. 2018 (https://eprint.iacr.org/2018/1041.pdf).
 #
-# `row_mat_times_mat` flattens both operands and brings them onto a common storage of whole
-# `n = d²` blocks before performing any rotation, so every shift below is a 1D `circshift` on
-# that storage. The shifts are listed in the same order in which `row_mat_times_mat` performs
-# them, and this function must be kept in sync with it.
+# For `C_{m×n} = A_{m×l} · B_{l×n}` the method is  C = Σ_{k} (ε^k ∘ σ(A)) ⊙ (ω^k ∘ τ(B))  with
+# σ/τ the row/column pre-rotations and ε/ω the column/row shift-and-tile operators. The enhanced
+# variant tiles the smallest-dimension operand and folds the result, so only `p = min(m, l, n)`
+# homomorphic multiplications are performed (one per loop iteration), at a multiplicative depth of
+# 1M+2C — the square case `m = l = n` reduces to E2DM exactly.
 #
-# The resulting set is `{-(d-1), …, d-1} ∪ {0, -d, …, -(d-1)*d}`, i.e. `3d - 2` shifts
-# independent of `l`, because every shift of the aggregation step is a multiple of `d` smaller
-# than `n`, and the shifts of steps 2 and 3 are a subset of the shifts of the sigma and tau transformations.
-function compute_matrix_multiplication_shifts(d::Integer, l::Integer)
+# Everything runs on the packed layout, flattened column-major. All padded dimensions are powers
+# of two: `M, L, N = next_power_of_two(m, l, n)` capped at `max_block_size`. The transforms work on
+# a `Rg × Cg` grid with `Rg = max(M, L)`, `Cg = max(L, N)`, cyclic over `storage = max(slots, Rg·Cg)`
+# whole blocks, so every operation below is a 1D `circshift` (level-free) plus a plaintext mask.
+
+# The source index (within one `Rg × Cg` block, column-major) that σ(A) and τ(B) read from the
+# native packed operand block. `A` is tiled to `Rg` rows with period `M` and `B` to `Cg` columns
+# with period `N`, which is what lets the enhanced fold complete the inner sum.
+matmul_sigma_source(q, M, L, Rg) = (q % M) + M * mod(q % Rg + q ÷ Rg, L)          # σ(A): A[i%M, (i+c)%L]
+matmul_tau_source(q, L, N, Rg)   = mod(q % Rg + q ÷ Rg, L) + L * mod(q ÷ Rg, N)   # τ(B): B[(r+j)%L, j%N]
+
+# The grid and loop parameters derived from the padded dimensions.
+function matmul_grid(M, L, N)
+    Rg = max(M, L)
+    Cg = max(L, N)
+    (Rg, Cg, Rg * Cg, min(M, L, N))
+end
+
+"""
+Returns the unique `circshift` amounts that `row_mat_times_mat` applies to the flattened arrays,
+for a left operand of *padded* shape `(M, L)` and a right operand of *padded* shape `(L, N)`.
+
+`row_mat_times_mat` brings every operand block onto a common storage of whole `Rg·Cg` blocks
+(`Rg = max(M, L)`, `Cg = max(L, N)`) before any rotation, so each amount below is a 1D `circshift`
+on that storage. The amounts are listed in the order the kernel performs them and **this function
+must be kept in sync with `row_mat_times_mat`** — the fresh-context tests in `test_packed.jl`
+fail if it reports fewer shifts than the kernel uses.
+"""
+function compute_matrix_multiplication_shifts(M::Integer, L::Integer, N::Integer)
+    Rg, _, P, p = matmul_grid(M, L, N)
     shifts = Int[]
-    r = d ÷ l
-    p = Int(log2(r)) # since d and l are always padded to a power of two, d÷l is also a power of two
 
-    # Step 1-1: linear transformation sigma on Ā
-    for k in -d+1:d-1
-        push!(shifts, -k)
+    # σ(A) and τ(B) linear transforms: one masked rotation per distinct diagonal.
+    for q in 0:P-1
+        push!(shifts, -mod(matmul_sigma_source(q, M, L, Rg) - q, P))
+        push!(shifts, -mod(matmul_tau_source(q, L, N, Rg) - q, P))
     end
 
-    # Step 1-2: linear transformation tau on B
-    for k in 0:d-1
-        push!(shifts, -(d * k))
-    end
-
-    # Steps 2 and 3
-    for k in 1:l-1
-        push!(shifts, -k, -(k - d), -(d * k))
-    end
-
-    # Step 4: aggregation for rectangular matrix multiplication
+    # ε^k (column shift of σ(A)) and ω^k (masked row shift of τ(B)), k = 0 … p-1.
     for k in 0:p-1
-        push!(shifts, -(l * d * 2^k))
+        push!(shifts, -(k * Rg))
+    end
+    for k in 1:p-1
+        push!(shifts, -k, -(k - Rg))
+    end
+
+    # Fold that completes the inner sum when fewer than `L` iterations were performed.
+    if N < L && N <= M              # n is the smallest dimension: fold column blocks
+        s = N
+        while s < L
+            push!(shifts, -(s * Rg))
+            s *= 2
+        end
+    elseif M < L                    # m is the smallest dimension: fold row blocks
+        s = M
+        while s < L
+            push!(shifts, -s)
+            s *= 2
+        end
+    end
+
+    # Repack of the `Rg × Cg` result into an `M × N` tiled block, only needed when `Rg > M`.
+    if Rg > M
+        for j in 0:N-1
+            push!(shifts, -((Rg - M) * j))
+        end
+        s = M * N
+        while s < P
+            push!(shifts, -s)
+            s *= 2
+        end
     end
 
     unique(shifts)
@@ -43,17 +92,16 @@ end
 
 Generate the rotation keys required to compute the matrix product `a * b` using the
 `private_key`, and store them in the given `context`. `shape_a` and `shape_b` are the
-*unpadded* shapes of the two operands, i.e. what [`size`](@ref) returns for either layout,
-given in the same order as in `a * b`: `shape_b` is either `(d, l)` for a matrix or `(d,)` for
-a vector, and `shape_a` has to be `(d, d)`.
+*unpadded* shapes of the two operands, given in the same order as in `a * b`: `shape_a` is
+`(m, l)` and `shape_b` is `(l, n)` for a matrix or `(l,)` for a vector. The only requirement
+on the shapes is that the contraction dimensions agree, i.e. `shape_a[2] == shape_b[1]`.
 
 Matrix multiplication always runs on the packed layout, so the shifts are those of the
 dimensions rounded up to the next power of two. Only the shifts the multiplication algorithm
-actually performs are initialized, which are `3d - 2` instead of all `d²` possible shifts of
-the internal working vector.
+actually performs are initialized, see [`compute_matrix_multiplication_shifts`](@ref).
 
 `packed` states whether *both* operands are already in packed layout. With `packed = false`,
-the keys of [`init_packing!`](@ref) are generated for both shapes as well, and those of
+the keys of [`init_packing!`](@ref) are generated for both operand shapes and those of
 [`init_unpacking!`](@ref) for the shape of the result, because a product of flat operands has to
 convert its operands first and unpacks its result again. Note that
 [`init_multiplication!`](@ref) is required for matrix multiplication as well.
@@ -67,189 +115,184 @@ function init_matrix_multiplication!(context::SecureContext, private_key::Privat
         throw(DimensionMismatch("second operand must be a matrix or a vector, " *
                                 "got shape $shape_b"))
     end
-    # A vector operand is multiplied as a d×1 matrix
-    d = shape_b[1]
-    l = length(shape_b) == 1 ? 1 : shape_b[2]
-    if d < 1 || l < 1
-        throw(DimensionMismatch("second operand must not be empty, got shape $shape_b"))
+    if length(shape_a) != 2
+        throw(DimensionMismatch("first operand must be a matrix, got shape $shape_a"))
     end
-
-    # Mirror the dimension checks of `row_mat_times_mat`
-    if length(shape_a) != 2 || shape_a[1] != d || shape_a[2] != d
-        throw(DimensionMismatch("first operand must be a $d×$d matrix, got shape $shape_a"))
+    m = shape_a[1]
+    l = shape_a[2]
+    # A vector operand is multiplied as an l×1 matrix
+    n = length(shape_b) == 1 ? 1 : shape_b[2]
+    if m < 1 || l < 1 || n < 1
+        throw(DimensionMismatch("operands must not be empty, got shapes $shape_a and $shape_b"))
+    end
+    if shape_b[1] != l
+        throw(DimensionMismatch("contraction dimensions must agree: first operand has $l " *
+                                "columns, second operand has $(shape_b[1]) rows"))
     end
 
     # `*` converts a flat operand with `as_packed` and unpacks the result again with
     # `as_unpacked`, both of which rotate, so those keys are part of what a product of flat
-    # operands needs. The result has the shape of the second operand.
+    # operands needs.
     if !packed
-        result_shape = length(shape_b) == 1 ? (Int(d),) : (Int(d), Int(l))
-        init_packing!(context, private_key, (Int(d), Int(d)))
-        init_packing!(context, private_key, result_shape)
+        result_shape = length(shape_b) == 1 ? (Int(m),) : (Int(m), Int(n))
+        init_packing!(context, private_key, (Int(m), Int(l)))
+        init_packing!(context, private_key,
+                      length(shape_b) == 1 ? (Int(l),) : (Int(l), Int(n)))
         init_unpacking!(context, private_key, result_shape)
     end
 
-    # The algorithm runs on the padded dimensions of one block, which are powers of two
-    d = min(next_power_of_two(d), max_block_size(slot_count(context)))
-    l = min(next_power_of_two(l), max_block_size(slot_count(context)))
-    if d % l != 0
-        throw(DimensionMismatch("number of rows l=$l does not divide number of columns d=$d"))
-    end
+    # The algorithm runs on the padded dimensions of one block, which are powers of two.
+    slots = slot_count(context)
+    M = min(next_power_of_two(m), max_block_size(slots))
+    L = min(next_power_of_two(l), max_block_size(slots))
+    N = min(next_power_of_two(n), max_block_size(slots))
+    _, _, block, _ = matmul_grid(M, L, N)
 
-    init_rotation!(context, private_key, max(slot_count(context), d * d),
-                   compute_matrix_multiplication_shifts(d, l)...)
+    init_rotation!(context, private_key, max(slots, block),
+                   compute_matrix_multiplication_shifts(M, L, N)...)
 end
 
 """
-Multiply two d x d matrices in row order
+    row_mat_times_mat(sm1, sm2)
 
-!!! Column order matrices
-    If `sm1` and `sm1` encode matrices ``A`` and ``B`` in column order, then `sm1` and `sm2` also encode ``A^T`` and ``B^T`` in row order.
-    If  `sm3` encodes  ``(A \\times B)^T`` in row order, then `sm3` also encodes ``A \\times B`` in column order.
-    Since  ``(A \\times B)^T = B^T \\times A^T``, we can simply swap the roles of ``A`` and ``B`` to use the algorithm on column-order matrices and get the correct result back, in column order.
+Compute the matrix product `sm1 * sm2`, i.e. `sm1` is the left operand of shape `(m, l)` and `sm2`
+the right operand of shape `(l, n)`, both in packed (column-major) layout. Returns the product of
+shape `(m, n)` in packed layout.
 
-Both operands are in packed layout, which is what makes every rotation below a plain,
-level-free rotation of the underlying ciphertext; `*` converts a flat operand with `as_packed`
-first and unpacks the result again with `as_unpacked`, so that a product keeps the layout of its
-operands.
+Implements the enhanced HEGMM algorithm (Algorithm 2 of Gao et al. 2024, see the file header): for
+each result block it computes `Σ_k (ε^k ∘ σ(sm1)) ⊙ (ω^k ∘ τ(sm2))` over `p = min(m, l, n)`
+iterations and folds the partial sums, so only `p` homomorphic multiplications are used at a
+multiplicative depth of 1M+2C. A matrix cut into several blocks is multiplied block-wise,
+`C_ij = Σ_k A_ik · B_kj`, with each block product computed by the same routine.
 
-See https://eprint.iacr.org/2018/1041.pdf
+`*` converts a flat operand with `as_packed` first and unpacks the result again with `as_unpacked`,
+so that a product keeps the layout of its operands.
 """
 function row_mat_times_mat(sm1, sm2)
-
-    # Suppose that we are given an l × d matrix A and a d × d matrix B such that l divides d
-
-    # shape[1] is num rows and shape[2] is num cols
-    # but this algorithm receives matrices in the wrong order (B,A instead of A,B), because they are column order, i.e. transposed
-    # because they are implicitly transposed, we have to switch num rows and num cols
-    # The algorithm runs on the padded dimensions, which are powers of two by construction
-    l = sm1.padded_shape[2] # num cols
-    d = sm1.padded_shape[1] # num rows
-
-    # The unpadded check comes first, so that the message talks about the shapes the caller
-    # passed
-    if size(sm2) != (size(sm1, 1), size(sm1, 1))
-        throw(DimensionMismatch("sm2 must be a d×d matrix, got $(size(sm2, 1))×$(size(sm2, 2))"))
+    # Unpadded dimensions first, so error messages talk about the shapes the caller passed.
+    if size(sm2) != (size(sm1, 2), size(sm2, 2))
+        throw(DimensionMismatch("contraction dimensions must agree: left operand is " *
+                                "$(size(sm1, 1))×$(size(sm1, 2)), right operand is " *
+                                "$(size(sm2, 1))×$(size(sm2, 2))"))
     end
+    m, n = size(sm1, 1), size(sm2, 2)
 
-    if sm2.padded_shape != (d, d)
-        throw(DimensionMismatch("sm2 must be a d×d matrix after padding, " *
-                                "got $(sm2.padded_shape[1])×$(sm2.padded_shape[2])"))
-    end
+    # Padded dimensions of one block (powers of two by construction).
+    M = sm1.padded_shape[1]
+    L = sm1.padded_shape[2]
+    N = sm2.padded_shape[2]
+    Rg, _, P, p = matmul_grid(M, L, N)
 
-    # `d` and `l` are powers of two, so `l` divides `d` as soon as it does not exceed it
-    if d % l != 0
-        throw(DimensionMismatch("number of rows l=$l does not divide number of columns d=$d"))
-    end
-
-    shape = size(sm1)
     ctx = sm1.array.context
-    n = d * d
-    # The storage every `circshift` below is cyclic over: one `n = d²` block, or a whole
-    # ciphertext if that is larger. Both are powers of two, so each operand's storage divides
-    # it.
-    storage = max(slot_count(ctx), n)
+    storage = max(slot_count(ctx), P)
+    # Mask values are tiled with period P just like the data, so they are built from the
+    # zero-based index *within* one block.
+    block_indices = mod.(0:storage-1, P)
 
-    # Construct Ā by repeating A d/l times to fill n = d² slots (Algorithm 3, Jiang et al.)
-    # In Section 5 Jiang et al:  "For simplicity, we assume that d is a power-of-two", which
-    # the packed layout guarantees by padding every dimension to the next power of two, as
-    # openfhe_numpy does, see https://github.com/openfheorg/openfhe-numpy/blob/45857c644bc75321d54f6cdd49cc63f3f948b224/openfhe_numpy/utils/packing.py#L123-L127
-    # Ā then needs no repeated doubling at all: `sm1` is tiled with period l*d, so every
-    # n = d² block of its storage already holds d/l copies of A. Bringing both operands onto
-    # the common storage only repeats whole tiles, which costs no homomorphic operation.
-    #
-    # A matrix that is cut into several blocks is multiplied block-wise,
-    # C_ij = Σ_k A_ik * B_kj, where every block product is the algorithm below. Every rotation
-    # of the algorithm acts on a single operand, sigma and phi^k on `sm1`, tau and psi^k on
-    # `sm2`, so each block is transformed once and reused for every block product it is part of
+    # A masked-rotation linear transform: `out[o] = src[source(o)]`, grouped into one `circshift`
+    # and one plaintext mask per distinct diagonal. Used for σ(A) and τ(B).
+    function linear_transform(src, source)
+        shift_of(q) = mod(source(q) - q, P)
+        shifts = Int[]
+        for q in 0:P-1
+            s = shift_of(q)
+            s in shifts || push!(shifts, s)
+        end
+        out = nothing
+        for s in shifts
+            mask = PlainArray(Float64[shift_of(q) == s ? 1 : 0 for q in block_indices], ctx)
+            term = circshift(src, -s) .* mask
+            out = out === nothing ? term : out + term
+        end
+        out
+    end
+
+    # Step 1: σ(A) (left) and τ(B) (right), each computed once per block and reused.
+    sigma(block) = linear_transform(block, q -> matmul_sigma_source(q, M, L, Rg))
+    tau(block)   = linear_transform(block, q -> matmul_tau_source(q, L, N, Rg))
+
+    # Step 2: accumulate `Σ_{k=0}^{p-1} ε^k(σ(A)) ⊙ ω^k(τ(B))` on the `Rg × Cg` grid.
+    # ε^k is a mask-free column shift; ω^k is a masked row shift. `k = 0` needs neither, which is
+    # what keeps a matrix-times-vector product (`p = 1`) at a multiplicative depth of two.
+    function combine(sigma_a, tau_b)
+        out = nothing
+        for k in 0:p-1
+            eps = circshift(sigma_a, -(k * Rg))
+            if k == 0
+                omega = tau_b
+            else
+                keep = PlainArray(Float64[q % Rg < Rg - k ? 1 : 0 for q in block_indices], ctx)
+                wrap = PlainArray(Float64[q % Rg >= Rg - k ? 1 : 0 for q in block_indices], ctx)
+                omega = circshift(tau_b, -k) .* keep + circshift(tau_b, -(k - Rg)) .* wrap
+            end
+            term = eps .* omega
+            out = out === nothing ? term : out + term
+        end
+        out
+    end
+
+    # Step 3: fold the partial products into the full inner sum, then repack the `Rg × Cg` grid
+    # into an `M × N` tiled block. Both the fold and the `Rg == M` repack are mask-free all-reduce
+    # doublings; only the `Rg > M` (left operand taller than the inner dimension) repack masks.
+    function finish(raw)
+        folded = raw
+        if N < L && N <= M              # n smallest: fold `L/N` column blocks
+            s = N
+            while s < L
+                folded = folded + circshift(folded, -(s * Rg))
+                s *= 2
+            end
+        elseif M < L                    # m smallest: fold `L/M` row blocks
+            s = M
+            while s < L
+                folded = folded + circshift(folded, -s)
+                s *= 2
+            end
+        end
+
+        if Rg == M
+            result = folded
+        else
+            result = nothing
+            for j in 0:N-1
+                mask = PlainArray(Float64[q < M * N && q ÷ M == j ? 1 : 0
+                                          for q in block_indices], ctx)
+                term = circshift(folded, -((Rg - M) * j)) .* mask
+                result = result === nothing ? term : result + term
+            end
+            s = M * N
+            while s < P
+                result = result + circshift(result, -s)
+                s *= 2
+            end
+        end
+        # Normalize the storage to the canonical result block length (`Rg·Cg` may exceed `M·N`).
+        resize(result, max(slot_count(ctx), M * N))
+    end
+
+    # A matrix cut into several blocks is multiplied block-wise, `C_ij = Σ_k A_ik · B_kj`. Every
+    # rotation of the algorithm acts on a single operand, so each block is transformed once and
+    # reused for every block product it is part of.
     blocks(a) = n_blocks(a) == 1 ? reshape([a.array], 1, 1) :
                 reshape([storage_chunk(a.array, b) for b in 1:n_blocks(a)], block_grid(a)...)
-    # In column order, `sm2 * sm1` is computed, so the result block (i, j) is the sum over k of
-    # the products of block (i, k) of `sm2` and block (k, j) of `sm1`
-    blocks1 = [replicate_storage(x, storage ÷ capacity(x)) for x in blocks(sm1)]
-    blocks2 = [replicate_storage(x, storage ÷ capacity(x)) for x in blocks(sm2)]
+    blocks_a = [replicate_storage(x, storage ÷ capacity(x)) for x in blocks(sm1)]
+    blocks_b = [replicate_storage(x, storage ÷ capacity(x)) for x in blocks(sm2)]
 
-    # The masks are tiled with period n just like the data, so they are built from the
-    # zero-based index *within* one block
-    block_indices = mod.(0:storage-1, n)
+    sigmas = [sigma(block) for block in blocks_a]   # σ of each block of the left operand
+    taus   = [tau(block)   for block in blocks_b]   # τ of each block of the right operand
 
-    # Step 1-1
-    # Compute linear Transformation sigma on Ā
-    function sigma(sm1)
-        sm1_sigma = PlainArray(zeros(storage), ctx)
-
-        for k in -d+1:d-1
-            if k >= 0
-                u_k_sigma = PlainArray([0 <= i-d*k && i-d*k < d-k ? 1 : 0 for i in block_indices], ctx)
-            else
-                u_k_sigma = PlainArray([-k <= i-(d+k)*d && i-(d+k)*d < d ? 1 : 0 for i in block_indices], ctx)
-            end
-            # Note that Rot(ct; i) in the paper is a leftshift, i.e. circshift(ct, -i)
-            sm1_sigma += circshift(sm1, -(k)) .* u_k_sigma
+    n_rows, n_inner = size(sigmas)
+    n_cols = size(taus, 2)
+    results = Matrix{Any}(nothing, n_rows, n_cols)
+    for i in 1:n_rows, j in 1:n_cols
+        raw = nothing
+        for k in 1:n_inner
+            term = combine(sigmas[i, k], taus[k, j])
+            raw = raw === nothing ? term : raw + term
         end
-        sm1_sigma
+        results[i, j] = finish(raw)
     end
 
-    # Step 1-2
-    # Compute linear Transformation tau on B
-    function tau(sm2)
-        sm2_tau = PlainArray(zeros(storage), ctx)
-
-        for k in 0:d-1
-            u_dk_tau = PlainArray([(i - k) / d in 0:d-1 ? 1 : 0 for  i in block_indices], ctx)
-            sm2_tau += circshift(sm2, -(d*k)) .* u_dk_tau
-        end
-        sm2_tau
-    end
-
-    # Steps 2 and 3: the k-th shifts of sigma(Ā) and tau(B)
-    function phi(sm1_sigma, k)
-        v_k = PlainArray([0 <= (i % d) && (i % d) < (d-k) ? 1 : 0 for  i in block_indices], ctx)
-        v_k_d = PlainArray([(d-k) <= (i % d) && (i % d) < d ? 1 : 0 for  i in block_indices], ctx)
-        circshift(sm1_sigma, -(k)) .* v_k + circshift(sm1_sigma, -(k-d)) .* v_k_d
-    end
-    psi(sm2_tau, k) = circshift(sm2_tau, -(d*k))
-
-    n_rows2, n_inner = size(blocks2)
-    n_cols1 = size(blocks1, 2)
-    sums = Matrix{Any}(nothing, n_rows2, n_cols1)
-    for k in 1:n_inner
-        # sigma and its shifts of the blocks of `sm1` in block row k, reused for every block
-        # row of `sm2`
-        sm1_k = map(1:n_cols1) do j
-            sm1_sigma = sigma(blocks1[k, j])
-            [m == 0 ? sm1_sigma : phi(sm1_sigma, m) for m in 0:l-1]
-        end
-        for i in 1:n_rows2
-            # tau and each of its shifts of a block of `sm2`, reused for every block column
-            sm2_tau = tau(blocks2[i, k])
-            for m in 0:l-1
-                sm2_m = m == 0 ? sm2_tau : psi(sm2_tau, m)
-                for j in 1:n_cols1
-                    term = sm1_k[j][m+1] .* sm2_m
-                    sums[i, j] = sums[i, j] === nothing ? term : sums[i, j] + term
-                end
-            end
-        end
-    end
-
-    # Step 4 (aggregation for rectangular matrix multiplication)
-    # Since d and l are powers of two, r = d ÷ l is as well, so the sub-blocks are aggregated
-    # by repeated doubling alone. The shifts are cyclic over a whole number of n-blocks, which
-    # makes this a full all-reduce: every l*d sub-block ends up with the complete product, so
-    # the result is a faithful tile of the padded (d, l) block and can serve as an operand of
-    # another multiplication. In the layout of the paper, where the d² block sits in a larger,
-    # zero-padded ciphertext, the same rotations pull in zeros instead and do leave partial
-    # sums above l*d. The aggregation is linear, so it is applied once to each sum of products.
-    r = d ÷ l
-    p = Int(log2(r))
-    results = map(sums) do sm3
-        for k in 0:p-1
-            sm3 += circshift(sm3, -(l*d*2^k))
-        end
-        sm3
-    end
     sm3 = length(results) == 1 ? only(results) : join_storage(vec(results))
-
-    return pack_result(sm3, shape, (d, l))
+    return pack_result(sm3, (m, n), (M, N))
 end
