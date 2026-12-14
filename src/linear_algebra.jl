@@ -211,24 +211,26 @@ function row_mat_times_mat(sm1, sm2)
     sigma(block) = linear_transform(block, q -> matmul_sigma_source(q, M, L, Rg))
     tau(block)   = linear_transform(block, q -> matmul_tau_source(q, L, N, Rg))
 
-    # Step 2: accumulate `Σ_{k=0}^{p-1} ε^k(σ(A)) ⊙ ω^k(τ(B))` on the `Rg × Cg` grid.
-    # ε^k is a mask-free column shift; ω^k is a masked row shift. `k = 0` needs neither, which is
-    # what keeps a matrix-times-vector product (`p = 1`) at a multiplicative depth of two.
-    function combine(sigma_a, tau_b)
-        out = nothing
-        for k in 0:p-1
-            eps = circshift(sigma_a, -(k * Rg))
-            if k == 0
-                omega = tau_b
-            else
-                keep = PlainArray(Float64[q % Rg < Rg - k ? 1 : 0 for q in block_indices], ctx)
-                wrap = PlainArray(Float64[q % Rg >= Rg - k ? 1 : 0 for q in block_indices], ctx)
-                omega = circshift(tau_b, -k) .* keep + circshift(tau_b, -(k - Rg)) .* wrap
-            end
-            term = eps .* omega
-            out = out === nothing ? term : out + term
+    # Step 2: accumulate `Σ_{k=0}^{p-1} ε^k(σ(A)) ⊙ ω^k(τ(B))` on the `Rg × Cg` grid. ε^k is a
+    # mask-free column shift of σ(A); ω^k is a masked row shift of τ(B); `k = 0` needs neither,
+    # which keeps a matrix-times-vector product (`p = 1`) at a multiplicative depth of two. Both
+    # ε^k and ω^k act on a single operand, so the `p` shifts of a block are built once and reused
+    # for every block product the block takes part in (see the block loop below); only the
+    # element-wise products stay inside that loop. The ω^k masks depend on `k` alone, not on the
+    # block, so they too are built once here.
+    keeps = [PlainArray(Float64[q % Rg < Rg - k ? 1 : 0 for q in block_indices], ctx) for k in 1:p-1]
+    wraps = [PlainArray(Float64[q % Rg >= Rg - k ? 1 : 0 for q in block_indices], ctx) for k in 1:p-1]
+
+    # The `p` column shifts ε^0..ε^{p-1} of one σ(A) block (ε^0 is the block itself).
+    eps_shifts(sigma_a) = [k == 0 ? sigma_a : circshift(sigma_a, -(k * Rg)) for k in 0:p-1]
+    # The `p` masked row shifts ω^0..ω^{p-1} of one τ(B) block (ω^0 is the block itself).
+    function omega_shifts(tau_b)
+        shifts = Vector{Any}(undef, p)
+        shifts[1] = tau_b
+        for k in 1:p-1
+            shifts[k + 1] = circshift(tau_b, -k) .* keeps[k] + circshift(tau_b, -(k - Rg)) .* wraps[k]
         end
-        out
+        shifts
     end
 
     # Step 3: fold the partial products into the full inner sum, then repack the `Rg × Cg` grid
@@ -283,15 +285,23 @@ function row_mat_times_mat(sm1, sm2)
 
     n_rows, n_inner = size(sigmas)
     n_cols = size(taus, 2)
-    results = Matrix{Any}(nothing, n_rows, n_cols)
-    for i in 1:n_rows, j in 1:n_cols
-        raw = nothing
-        for k in 1:n_inner
-            term = combine(sigmas[i, k], taus[k, j])
-            raw = raw === nothing ? term : raw + term
+    # `C_ij = Σ_k Σ_t ε^t(σ(A_ik)) ⊙ ω^t(τ(B_kj))`. The `p` ε-shifts of each σ block in inner
+    # column `k` are built once and reused for every result column `j`; the `p` ω-shifts of a τ
+    # block `(k, j)` are built once and reused for every result row `i`. Only the element-wise
+    # products stay in the innermost loop, so the shift-and-tile stage costs `O(blocks²)` rotations
+    # rather than `O(blocks³)` - the same reuse the original E2DM kernel used.
+    sums = Matrix{Any}(nothing, n_rows, n_cols)
+    for k in 1:n_inner
+        eps_k = [eps_shifts(sigmas[i, k]) for i in 1:n_rows]
+        for j in 1:n_cols
+            omega = omega_shifts(taus[k, j])
+            for i in 1:n_rows, t in 1:p
+                term = eps_k[i][t] .* omega[t]
+                sums[i, j] = sums[i, j] === nothing ? term : sums[i, j] + term
+            end
         end
-        results[i, j] = finish(raw)
     end
+    results = [finish(sums[i, j]) for i in 1:n_rows, j in 1:n_cols]
 
     sm3 = length(results) == 1 ? only(results) : join_storage(vec(results))
     return pack_result(sm3, (m, n), (M, N))
