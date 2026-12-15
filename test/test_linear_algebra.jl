@@ -129,10 +129,16 @@ end
     batch_size = OpenFHE.GetBatchSize(OpenFHE.GetEncodingParams(SecureArithmetic.get_crypto_context(context)))
     d_fits_batch_size = Int(floor(sqrt(batch_size)))
 
-    for d in [d_fits_batch_size, d_fits_batch_size+1]
-        m = rand(d,d)
-        v = rand(d)
-        @testset "$(d)x$(d)" begin
+    # (rows, len) for A(rows x len) * v(len) -> vector of length rows. The square cases pin the
+    # original path; rows != len exercises the rectangular kernel and that the result length is
+    # the matrix row count, not the contraction length.
+    for (rows, len) in [(d_fits_batch_size, d_fits_batch_size),
+                        (d_fits_batch_size+1, d_fits_batch_size+1),
+                        (4, 2),   # rows > len
+                        (2, 4)]   # rows < len
+        m = rand(rows, len)
+        v = rand(len)
+        @testset "$(rows)x$(len) * $(len)" begin
             pm = PlainMatrix(m, context)
             pv = PlainVector(v, context)
 
@@ -149,11 +155,11 @@ end
             @test collect(decrypt(pm * sv, private_key)) ≈ expected
             @test collect(pm * pv) ≈ expected
 
-            # A vector operand gives a vector back, as in Base - the `d×1` matrix the kernel
+            # A vector operand gives a vector back, as in Base - the `len×1` matrix the kernel
             # multiplies is an internal detail
             @test sm * sv isa SecureVector
             @test pm * pv isa PlainVector
-            @test size(sm * sv) == (d,)
+            @test size(sm * sv) == (rows,)
         end
     end
 end
@@ -168,25 +174,30 @@ end
 @testset verbose=true showtiming=true "mat_mat_mul_rotation_keys" begin
     Random.seed!(3141)
 
-    # (d, l) pairs covering the branches of the multiplication algorithm, which runs on the
-    # dimensions padded to the next power of two:
-    # l == d                           no aggregation at all
-    # padded l < padded d              aggregation by repeated doubling
-    # padded d^2 <= batch_size (16)    single ciphertext
-    # padded d^2 >  batch_size         rotations across ciphertext boundaries
-    for (d, l) in [(2, 2),   # square, single ciphertext
-                   (4, 2),   # r = 2, single ciphertext
-                   (4, 1),   # r = 4, single ciphertext
-                   (5, 5),   # padded to 8x8, square, multiple ciphertexts
-                   (6, 2),   # padded to 8x8 * 8x2, multiple ciphertexts
-                   (6, 1),   # padded to 8x8 * 8x1, multiple ciphertexts
-                   (6, 4),   # l = 4 does not divide d = 6, but 4 divides the padded 8
-                   (5, 3)]   # padded d > d and l > 1, the only case where unpacking rotates
-        @testset "$(d)x$(d) * $(d)x$(l)" begin
+    # (m, l, n) triples computing A(m x l) * B(l x n), covering the branches of the
+    # multiplication algorithm, which runs on the dimensions padded to the next power of two:
+    # square (m == l == n)             the original e2dm path
+    # n < l / m < l / l smallest       the HEGMM crop and duplication branches
+    # padded M*N <= batch_size (16)    single ciphertext
+    # padded M*N >  batch_size         rotations across ciphertext boundaries
+    for (m, l, n) in [(2, 2, 2),   # square, single ciphertext
+                      (4, 4, 2),   # r = 2, single ciphertext
+                      (4, 4, 1),   # r = 4, single ciphertext
+                      (5, 5, 5),   # padded to 8x8, square, multiple ciphertexts
+                      (6, 6, 2),   # padded to 8x8 * 8x2, multiple ciphertexts
+                      (6, 6, 1),   # padded to 8x8 * 8x1, multiple ciphertexts
+                      (6, 6, 4),   # l = 4 does not divide d = 6, but 4 divides the padded 8
+                      (5, 5, 3),   # padded d > d and l > 1, the only case where unpacking rotates
+                      (3, 2, 4),   # m > l and n > l (both operands grown to the output grid)
+                      (2, 4, 4),   # m < l (m is the smallest dimension)
+                      (4, 2, 4),   # l smallest, single ciphertext
+                      (6, 3, 5),   # non-divisible, all three dims differ, multiple ciphertexts
+                      (13, 7, 9)]  # multi-ciphertext rectangular, m > l, n > l
+        @testset "$(m)x$(l) * $(l)x$(n)" begin
             (context, public_key, private_key) = make_context()
 
-            m1 = rand(d, d)
-            m2 = rand(d, l)
+            m1 = rand(m, l)
+            m2 = rand(l, n)
 
             pm1 = PlainMatrix(m1, context)
             pm2 = PlainMatrix(m2, context)

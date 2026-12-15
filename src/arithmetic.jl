@@ -199,16 +199,16 @@ Base.Broadcast.broadcastable(a::SecureArrayPacked) = a
 @inline Base.Broadcast.broadcasted(::SecureArrayStyle, ::typeof(*), scalar::Real, a::AnyArrayPacked) = a * scalar
 
 # Matrix Multiplication
-# For matrices in column-major order, we have to swap the arguments order
-# Matrix multiplication always runs on the packed layout, 
-# so a pair of flat operands is packed with `as_packed` on the way in and unpacked again
-# with `as_unpacked` on the way out. This is still cheaper than the jiang algorithm on flat arrays directly
-Base.:*(sm1::AnyPackedMatrix{B}, sm2::AnyPackedMatrix{B}) where {B} = SecureArithmetic.row_mat_times_mat(sm2, sm1)
-Base.:*(sm1::AnyFlatMatrix{B}, sm2::AnyFlatMatrix{B}) where {B} = as_unpacked(SecureArithmetic.row_mat_times_mat(as_packed(sm2), as_packed(sm1)))
-# d×d-Matrix * d-Vector is computed as d×d-Matrix * d×1-Matrix, where l=1 divides d, and the
-# reshape is undone on the way out so that a vector operand gives a vector back, as in Base.
-Base.:*(sm::AnyPackedMatrix{B}, sv::AnyPackedVector{B}) where {B} = reshape(SecureArithmetic.row_mat_times_mat(reshape(sv, (length(sv), 1)), sm), (length(sv),))
-Base.:*(sm::AnyFlatMatrix{B}, sv::AnyFlatVector{B}) where {B} = as_unpacked(reshape(SecureArithmetic.row_mat_times_mat(reshape(as_packed(sv), (length(sv), 1)), as_packed(sm)), (length(sv),)))
+# The kernel computes `left * right` directly on the packed, column-major layout. Matrix
+# multiplication always runs on the packed layout, so a pair of flat operands is packed with
+# `as_packed` on the way in and unpacked again with `as_unpacked` on the way out. This is still
+# cheaper than the jiang algorithm on flat arrays directly.
+Base.:*(sm1::AnyPackedMatrix{B}, sm2::AnyPackedMatrix{B}) where {B} = SecureArithmetic.row_mat_times_mat(sm1, sm2)
+Base.:*(sm1::AnyFlatMatrix{B}, sm2::AnyFlatMatrix{B}) where {B} = as_unpacked(SecureArithmetic.row_mat_times_mat(as_packed(sm1), as_packed(sm2)))
+# m×l-Matrix * l-Vector is computed as m×l-Matrix * l×1-Matrix, and the reshape is undone on the
+# way out so that a vector operand gives an m-vector back, as in Base.
+Base.:*(sm::AnyPackedMatrix{B}, sv::AnyPackedVector{B}) where {B} = reshape(SecureArithmetic.row_mat_times_mat(sm, reshape(sv, (length(sv), 1))), (size(sm, 1),))
+Base.:*(sm::AnyFlatMatrix{B}, sv::AnyFlatVector{B}) where {B} = as_unpacked(reshape(SecureArithmetic.row_mat_times_mat(as_packed(sm), reshape(as_packed(sv), (length(sv), 1))), (size(sm, 1),)))
 
 # Mixing the layouts in one product is not supported, the implicit conversion would hide a multiplicative level. 
 # Spelled out as methods rather than left to fall through, so that the error says what to do instead of being a

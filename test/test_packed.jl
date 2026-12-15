@@ -110,24 +110,33 @@ end
 @testset verbose=true showtiming=true "packed_mat_mat_mul" begin
     Random.seed!(3141)
 
-    # (d, l) pairs covering the storage regimes and the algorithm's branches. The batch size
-    # is 16, so D^2 of 4/16/64 lands in the tiled / exact-fit / multi-ciphertext regime.
-    for (d, l) in [(2, 2),   # D^2 = 4  < 16, square
-                   (4, 4),   # D^2 = 16 == 16, square
-                   (4, 2),   # exact fit, rectangular
-                   (4, 1),   # exact fit, matrix times vector
-                   (3, 3),   # padded to 4x4, square
-                   (5, 5),   # padded to 8x8, D^2 = 64 > 16, multiple ciphertexts
-                   (5, 1),   # padded to 8x8, matrix times vector, multiple ciphertexts
-                   (6, 3),   # padded to 8x8 * 8x4, rectangular, multiple ciphertexts
-                   (6, 4)]   # l = 4 does not divide d = 6, but L = 4 divides D = 8
-        @testset "$(d)x$(d) * $(d)x$(l)" begin
+    # (m, l, n) triples computing A(m x l) * B(l x n), covering the storage regimes and the
+    # algorithm's branches. The batch size is 16, so the output period M*N of 4/16/64 lands in
+    # the tiled / exact-fit / multi-ciphertext regime. The square-left cases (m == l) pin the
+    # original e2dm path; the rest exercise the arbitrary-shape HEGMM kernel - n > l (column
+    # duplication), m > l (row duplication), and each of m / l / n being the smallest dimension.
+    for (m, l, n) in [(2, 2, 2),   # M*N = 4  < 16, square
+                      (4, 4, 4),   # M*N = 16 == 16, square
+                      (4, 4, 2),   # exact fit, rectangular, n < l
+                      (4, 4, 1),   # exact fit, matrix times vector
+                      (3, 3, 3),   # padded to 4x4, square
+                      (5, 5, 5),   # padded to 8x8, M*N = 64 > 16, multiple ciphertexts
+                      (5, 5, 1),   # padded to 8x8, matrix times vector, multiple ciphertexts
+                      (6, 6, 3),   # padded to 8x8 * 8x4, rectangular, multiple ciphertexts
+                      (6, 6, 4),   # l = 4 does not divide 6, but L = 4 divides D = 8
+                      (3, 2, 4),   # m > l and n > l: both operands grown to the output grid
+                      (2, 4, 4),   # m < l (m is the smallest dimension)
+                      (4, 2, 4),   # l < m and l < n (l is the smallest dimension)
+                      (6, 3, 5),   # non-power-of-two, non-divisible, all three dims differ
+                      (8, 2, 6),   # l smallest, multiple ciphertexts
+                      (10, 4, 6)]  # multi-ciphertext rectangular, m > l, n > l
+        @testset "$(m)x$(l) * $(l)x$(n)" begin
             (context, public_key, private_key) = make_context()
 
             # Asymmetric operands: a symmetric one would not catch a transposition error,
             # which is the main failure mode of the column-major layout.
-            m1 = rand(d, d)
-            m2 = rand(d, l)
+            m1 = rand(m, l)
+            m2 = rand(l, n)
 
             pm1 = PlainArrayPacked(m1, context)
             pm2 = PlainArrayPacked(m2, context)
@@ -202,15 +211,60 @@ end
     end
 end
 
+# The chain above keeps a square left operand so it can reuse m1; this one feeds a genuinely
+# rectangular result C(m x n) into a second product C * D(n x p) with a distinct third operand,
+# so the non-square result is consumed as a left operand of a differently shaped multiply.
+@testset verbose=true showtiming=true "rectangular results chain through a third operand" begin
+    Random.seed!(3141)
+
+    for (m, l, n, p) in [(4, 2, 3, 2),   # single-ciphertext grids throughout
+                         (6, 3, 5, 4),   # n > l then p < n, multi-ciphertext
+                         (8, 4, 6, 2)]   # multi-block left operand in the second product
+        @testset "$(m)x$(l) * $(l)x$(n) * $(n)x$(p)" begin
+            (context, public_key, private_key) = make_context(; depth = 12)
+
+            # Keep magnitudes small so the two products stay within the last modulus, as the
+            # square chain above does.
+            a = rand(m, l) ./ 8
+            b = rand(l, n) ./ 8
+            d = rand(n, p) ./ 8
+
+            pa = PlainArrayPacked(a, context)
+            pb = PlainArrayPacked(b, context)
+            pd = PlainArrayPacked(d, context)
+            init_matrix_multiplication!(context, private_key, size(pa), size(pb); packed = true)
+            init_matrix_multiplication!(context, private_key, (m, n), size(pd); packed = true)
+            init_multiplication!(context, private_key)
+
+            c = encrypt(pa, public_key) * encrypt(pb, public_key)
+            @test collect(decrypt(c, private_key)) ≈ a * b
+
+            chained = c * encrypt(pd, public_key)
+            @test collect(decrypt(chained, private_key)) ≈ (a * b) * d
+            @test size(chained) == (m, p)
+
+            release_context_memory()
+            GC.gc()
+        end
+    end
+end
+
 @testset verbose=true showtiming=true "packed matrix times vector" begin
     Random.seed!(3141)
 
-    for d in (4, 5)
-        @testset "$(d)x$(d)" begin
+    # (rows, len) pairs for A(rows x len) * v(len) -> vector of length rows. The square cases
+    # pin the original path; rows != len exercises the rectangular kernel and, crucially, that
+    # the result vector has length `rows` (the matrix row count), not the contraction length.
+    for (rows, len) in [(4, 4),   # square
+                        (5, 5),   # square, multiple ciphertexts
+                        (4, 2),   # rows > len
+                        (2, 4),   # rows < len
+                        (6, 3)]   # non-divisible, multiple ciphertexts
+        @testset "$(rows)x$(len) * $(len)" begin
             (context, public_key, private_key) = make_context()
 
-            m = rand(d, d)
-            v = rand(d)
+            m = rand(rows, len)
+            v = rand(len)
 
             pm = PlainArrayPacked(m, context)
             pv = PlainArrayPacked(v, context)
@@ -221,7 +275,7 @@ end
                                         packed = true)
             init_multiplication!(context, private_key)
 
-            # A vector operand gives a vector back, as in Base - the d x 1 matrix the kernel
+            # A vector operand gives a vector back, as in Base - the len x 1 matrix the kernel
             # multiplies is an internal detail that `*` undoes again
             expected = m * v
 
@@ -232,8 +286,8 @@ end
 
             @test sm * sv isa SecureVectorPacked
             @test pm * pv isa PlainVectorPacked
-            @test size(sm * sv) == (d,)
-            @test (sm * sv).padded_shape == (min(SecureArithmetic.next_power_of_two(d), 4),)
+            @test size(sm * sv) == (rows,)
+            @test (sm * sv).padded_shape == (min(SecureArithmetic.next_power_of_two(rows), 4),)
 
             release_context_memory()
             GC.gc()
@@ -432,10 +486,11 @@ end
     context = SecureContext(Unencrypted())
     public_key, private_key = generate_keys(context)
 
-    for (d, l) in [(4, 4), (5, 5), (8, 2), (6, 4), (17, 17)]
-        @testset "$(d)x$(d) * $(d)x$(l)" begin
-            m1 = rand(d, d)
-            m2 = rand(d, l)
+    for (m, l, n) in [(4, 4, 4), (5, 5, 5), (8, 8, 2), (6, 6, 4), (17, 17, 17),
+                      (3, 2, 4), (2, 4, 4), (4, 2, 4), (6, 3, 5), (10, 4, 6)]
+        @testset "$(m)x$(l) * $(l)x$(n)" begin
+            m1 = rand(m, l)
+            m2 = rand(l, n)
 
             pm1 = PlainArrayPacked(m1, context)
             pm2 = PlainArrayPacked(m2, context)
