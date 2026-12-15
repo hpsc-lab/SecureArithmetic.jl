@@ -269,7 +269,10 @@ function row_mat_times_mat(sm1, sm2)
             end
         end
         # Normalize the storage to the canonical result block length (`Rg·Cg` may exceed `M·N`).
-        resize(result, max(slot_count(ctx), M * N))
+        # When it already matches - every square / E2DM-equivalent block - skip the `resize`, as
+        # it would only clone the ciphertexts without changing their length.
+        target = max(slot_count(ctx), M * N)
+        capacity(result) == target ? result : resize(result, target)
     end
 
     # A matrix cut into several blocks is multiplied block-wise, `C_ij = Σ_k A_ik · B_kj`. Every
