@@ -190,26 +190,37 @@ function row_mat_times_mat(sm1, sm2)
     block_indices = mod.(0:storage-1, P)
 
     # A masked-rotation linear transform: `out[o] = src[source(o)]`, grouped into one `circshift`
-    # and one plaintext mask per distinct diagonal. Used for σ(A) and τ(B).
-    function linear_transform(src, source)
+    # and one plaintext mask per distinct diagonal. Used for σ(A) and τ(B). The diagonals - the
+    # `(shift, mask)` pairs - depend only on `source` and the block geometry, not on the operand,
+    # so they are built once here as a *plan* and reused for every block the transform is applied
+    # to (all A blocks share σ's plan, all B blocks share τ's). Rebuilding the masks per block
+    # would re-encode the same plaintexts once per block; that encoding can cost more than the
+    # homomorphic multiplies themselves, so it is hoisted out of the block loop.
+    function linear_transform_plan(source)
         shift_of(q) = mod(source(q) - q, P)
         shifts = Int[]
         for q in 0:P-1
             s = shift_of(q)
             s in shifts || push!(shifts, s)
         end
+        [(s, PlainArray(Float64[shift_of(q) == s ? 1 : 0 for q in block_indices], ctx))
+         for s in shifts]
+    end
+    function apply_linear_transform(src, plan)
         out = nothing
-        for s in shifts
-            mask = PlainArray(Float64[shift_of(q) == s ? 1 : 0 for q in block_indices], ctx)
+        for (s, mask) in plan
             term = circshift(src, -s) .* mask
             out = out === nothing ? term : out + term
         end
         out
     end
 
-    # Step 1: σ(A) (left) and τ(B) (right), each computed once per block and reused.
-    sigma(block) = linear_transform(block, q -> matmul_sigma_source(q, M, L, Rg))
-    tau(block)   = linear_transform(block, q -> matmul_tau_source(q, L, N, Rg))
+    # Step 1: σ(A) (left) and τ(B) (right), each computed once per block and reused. The plans
+    # (shift lists and encoded masks) are built once per call, not once per block.
+    sigma_plan = linear_transform_plan(q -> matmul_sigma_source(q, M, L, Rg))
+    tau_plan   = linear_transform_plan(q -> matmul_tau_source(q, L, N, Rg))
+    sigma(block) = apply_linear_transform(block, sigma_plan)
+    tau(block)   = apply_linear_transform(block, tau_plan)
 
     # Step 2: accumulate `Σ_{k=0}^{p-1} ε^k(σ(A)) ⊙ ω^k(τ(B))` on the `Rg × Cg` grid. ε^k is a
     # mask-free column shift of σ(A); ω^k is a masked row shift of τ(B); `k = 0` needs neither,
@@ -236,6 +247,11 @@ function row_mat_times_mat(sm1, sm2)
     # Step 3: fold the partial products into the full inner sum, then repack the `Rg × Cg` grid
     # into an `M × N` tiled block. Both the fold and the `Rg == M` repack are mask-free all-reduce
     # doublings; only the `Rg > M` (left operand taller than the inner dimension) repack masks.
+    # Those `N` repack masks depend only on the geometry, so they too are built once here and
+    # reused for every result block instead of being rebuilt inside `finish`.
+    repack_masks = Rg > M ?
+        [PlainArray(Float64[q < M * N && q ÷ M == j ? 1 : 0 for q in block_indices], ctx)
+         for j in 0:N-1] : nothing
     function finish(raw)
         folded = raw
         if N < L && N <= M              # n smallest: fold `L/N` column blocks
@@ -257,9 +273,7 @@ function row_mat_times_mat(sm1, sm2)
         else
             result = nothing
             for j in 0:N-1
-                mask = PlainArray(Float64[q < M * N && q ÷ M == j ? 1 : 0
-                                          for q in block_indices], ctx)
-                term = circshift(folded, -((Rg - M) * j)) .* mask
+                term = circshift(folded, -((Rg - M) * j)) .* repack_masks[j + 1]
                 result = result === nothing ? term : result + term
             end
             s = M * N
